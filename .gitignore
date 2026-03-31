@@ -4,3 +4,7 @@ tokenizers/
 tokenizer/tokenizer.json
 data/tokenized/
 wandb/
+
+# Python bytecode
+__pycache__/
+*.pyc
