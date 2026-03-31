@@ -37,9 +37,6 @@ class MyTokenizer:
         path = str(Path(path).resolve())
         self._tok = _HFTokenizer.from_file(path)
 
-        # Enable padding and truncation for batched encoding
-        self._tok.enable_padding(pad_id=self.pad_id, pad_token="<pad>")
-
         # Store special token IDs for quick access
         vocab = self._tok.get_vocab()
         self.unk_id: int = vocab.get("<unk>", 0)
@@ -47,6 +44,9 @@ class MyTokenizer:
         self.bos_id: int = vocab.get("<bos>", 2)
         self.eos_id: int = vocab.get("<eos>", 3)
         self.sep_id: int = vocab.get("<sep>", 4)
+
+        # Enable padding and truncation for batched encoding
+        self._tok.enable_padding(pad_id=self.pad_id, pad_token="<pad>")
 
     # ── Properties ────────────────────────────────────────────────────────────
 

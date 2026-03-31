@@ -1,0 +1,6 @@
+data/processed/
+data/raw/
+tokenizers/
+tokenizer/tokenizer.json
+data/tokenized/
+wandb/

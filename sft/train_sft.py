@@ -50,7 +50,12 @@ def train_sft(cfg: SFTConfig):
     Args:
         cfg: SFTConfig with all training hyperparameters
     """
-    device    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "no": torch.float32}
     autocast_t = dtype_map.get(cfg.mixed_precision, torch.bfloat16)
 

@@ -416,7 +416,12 @@ def train_rlhf(cfg: RLHFConfig):
     except ImportError:
         HAS_WANDB = False
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     console.rule("[bold blue]RLHF Training (PPO)")
 
     # ── Load components ───────────────────────────────────────────────────────

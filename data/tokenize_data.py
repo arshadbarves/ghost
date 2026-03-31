@@ -101,9 +101,19 @@ def tokenize_and_save(
         args = [(t, tokenizer_path) for t in split_texts]
 
         all_ids = []
-        with Pool(num_workers) as pool:
-            for ids in pool.imap(tokenize_document, args, chunksize=64):
-                all_ids.extend(ids)
+        with Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            TextColumn("({task.completed}/{task.total})"),
+            TimeRemainingColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task(f"Tokenizing {split_name}", total=len(split_texts))
+            with Pool(num_workers) as pool:
+                for ids in pool.imap(tokenize_document, args, chunksize=64):
+                    all_ids.extend(ids)
+                    progress.advance(task)
 
         n_tokens = len(all_ids)
         console.print(f"  Tokens: {n_tokens:,}  ({n_tokens / 1e9:.2f}B)")
