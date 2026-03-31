@@ -4,6 +4,7 @@ train.py — Pre-training loop for the language model.
 This script trains the model on raw text data using next-token prediction.
 Supports:
   - Single GPU and multi-GPU (via torch.distributed / Accelerate)
+  - TPU (Google Colab via torch_xla)
   - Mixed precision (bf16 / fp16)
   - Gradient accumulation (simulate large batch on small GPU)
   - Cosine LR schedule with warmup
@@ -13,6 +14,9 @@ Supports:
 
 Usage (single GPU):
     python train.py --preset small
+
+Usage (Google Colab TPU):
+    python train.py --preset tiny --total-steps 500
 
 Usage (multi-GPU with Accelerate):
     accelerate launch --num_processes 4 train.py --preset medium
@@ -37,6 +41,15 @@ try:
     HAS_WANDB = True
 except ImportError:
     HAS_WANDB = False
+
+# TPU support for Google Colab
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    HAS_TPU = True
+except ImportError:
+    HAS_TPU = False
+    xm = None
 
 from config import ModelConfig, TrainingConfig, PRESETS
 from model.gpt import LanguageModel
@@ -134,12 +147,22 @@ def train(
         resume_path: Path to checkpoint to resume from (optional)
     """
     # ── Device setup ─────────────────────────────────────────────────────────
+    # Priority: CUDA (Colab GPU) > TPU (Colab TPU) > MPS (Apple M1) > CPU
     if torch.cuda.is_available():
         device = torch.device("cuda")
+        console.print("  [green]Using CUDA GPU (Google Colab)[/green]")
+        console.print(f"  [green]GPU: {torch.cuda.get_device_name(0)}[/green]")
+    elif HAS_TPU:
+        # TPU support for Google Colab
+        device = xm.xla_device()
+        console.print("  [green]Using TPU (Google Colab)[/green]")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
+        console.print("  [green]Using Apple MPS GPU[/green]")
     else:
         device = torch.device("cpu")
+        console.print("  [yellow]Using CPU[/yellow]")
+    
     dtype_map  = {"bf16": torch.bfloat16, "fp16": torch.float16, "no": torch.float32}
     autocast_t = dtype_map.get(train_cfg.mixed_precision, torch.bfloat16)
 
@@ -163,10 +186,16 @@ def train(
     n_params = model.num_parameters()
     console.print(f"  Parameters: {n_params/1e6:.1f}M trainable")
 
-    # Compile for ~30% speedup on PyTorch 2.0+ (Linux / CUDA only)
-    if hasattr(torch, "compile") and device.type == "cuda":
-        console.print("  Compiling model with torch.compile()...")
-        model = torch.compile(model)
+    # Compile for ~30% speedup on PyTorch 2.0+ (CUDA, MPS, and TPU)
+    if hasattr(torch, "compile"):
+        if device.type == "cuda":
+            console.print("  Compiling model with torch.compile() (CUDA)...")
+            model = torch.compile(model)
+        elif device.type == "mps":
+            console.print("  Compiling model with torch.compile() (MPS)...")
+            model = torch.compile(model)
+        elif device.type == "xla":
+            console.print("  TPU handles compilation automatically...")
 
     # ── Optimiser ─────────────────────────────────────────────────────────────
     # Separate weight decay: apply only to weight matrices (not biases or norms)
@@ -190,9 +219,12 @@ def train(
         fused= (device.type == "cuda"),  # fused AdamW ~30% faster
     )
 
-    # GradScaler for fp16 (not needed for bf16)
-    use_scaler = (train_cfg.mixed_precision == "fp16")
-    scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
+    # GradScaler for fp16 (not needed for bf16 or TPU)
+    use_scaler = (train_cfg.mixed_precision == "fp16") and device.type != "xla"
+    if device.type != "xla":
+        scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
+    else:
+        scaler = None
 
     # ── Resume from checkpoint ────────────────────────────────────────────────
     start_step = 0
@@ -275,13 +307,18 @@ def train(
                     train_iter = iter(train_loader)
                     batch = next(train_iter)
 
-                input_ids = batch["input_ids"].to(device, non_blocking=True)
-                labels    = batch["labels"].to(device,    non_blocking=True)
+                input_ids = batch["input_ids"].to(device, non_blocking=(device.type != "xla"))
+                labels    = batch["labels"].to(device,    non_blocking=(device.type != "xla"))
 
-                with torch.autocast(device_type=device.type, dtype=autocast_t):
+                # TPU uses bf16 natively without autocast
+                if device.type == "xla":
                     out  = model(input_ids, labels=labels)
-                    # Scale loss by accumulation steps (to get mean, not sum)
                     loss = out["loss"] / train_cfg.grad_accumulation_steps
+                else:
+                    with torch.autocast(device_type=device.type, dtype=autocast_t):
+                        out  = model(input_ids, labels=labels)
+                        # Scale loss by accumulation steps (to get mean, not sum)
+                        loss = out["loss"] / train_cfg.grad_accumulation_steps
 
                 if use_scaler:
                     scaler.scale(loss).backward()
@@ -291,18 +328,24 @@ def train(
                 step_loss += loss.item()
 
             # ── Gradient clipping & optimiser step ───────────────────────────────
-            if use_scaler:
-                scaler.unscale_(optimizer)
-
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), train_cfg.grad_clip
-            ).item()
-
-            if use_scaler:
-                scaler.step(optimizer)
-                scaler.update()
+            if device.type == "xla":
+                # TPU-specific: use xm.clip_gradients and xm.optimizer_step
+                if train_cfg.grad_clip > 0:
+                    xm.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                xm.optimizer_step(optimizer)
             else:
-                optimizer.step()
+                if use_scaler:
+                    scaler.unscale_(optimizer)
+
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), train_cfg.grad_clip
+                ).item()
+
+                if use_scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
 
             step += 1
             accum_loss = 0.9 * accum_loss + 0.1 * step_loss  # exponential moving avg

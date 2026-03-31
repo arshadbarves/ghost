@@ -33,6 +33,15 @@ try:
 except ImportError:
     HAS_WANDB = False
 
+# TPU support for Google Colab
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    HAS_TPU = True
+except ImportError:
+    HAS_TPU = False
+    xm = None
+
 from config import ModelConfig, SFTConfig
 from model.gpt import LanguageModel
 from tokenizer.tokenizer import MyTokenizer
@@ -52,10 +61,16 @@ def train_sft(cfg: SFTConfig):
     """
     if torch.cuda.is_available():
         device = torch.device("cuda")
+        console.print("  [green]Using CUDA GPU[/green]")
+    elif HAS_TPU:
+        device = xm.xla_device()
+        console.print("  [green]Using TPU (Google Colab)[/green]")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
+        console.print("  [green]Using Apple MPS GPU[/green]")
     else:
         device = torch.device("cpu")
+        console.print("  [yellow]Using CPU[/yellow]")
     dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "no": torch.float32}
     autocast_t = dtype_map.get(cfg.mixed_precision, torch.bfloat16)
 

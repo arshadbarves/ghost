@@ -256,12 +256,27 @@ def train_reward_model(cfg: RLHFConfig):
     except ImportError:
         HAS_WANDB = False
 
+    # TPU support for Google Colab
+    try:
+        import torch_xla
+        import torch_xla.core.xla_model as xm
+        HAS_TPU = True
+    except ImportError:
+        HAS_TPU = False
+        xm = None
+
     if torch.cuda.is_available():
         device = torch.device("cuda")
+        console.print("  [green]Using CUDA GPU[/green]")
+    elif HAS_TPU:
+        device = xm.xla_device()
+        console.print("  [green]Using TPU (Google Colab)[/green]")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
+        console.print("  [green]Using Apple MPS GPU[/green]")
     else:
         device = torch.device("cpu")
+        console.print("  [yellow]Using CPU[/yellow]")
     dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "no": torch.float32}
     autocast_t = dtype_map.get(cfg.mixed_precision, torch.bfloat16)
 
@@ -302,7 +317,7 @@ def train_reward_model(cfg: RLHFConfig):
     # ── Optimiser ─────────────────────────────────────────────────────────────
     optimizer = torch.optim.AdamW(rm.parameters(),
                                   lr=cfg.rm_learning_rate, weight_decay=0.01)
-    scaler    = torch.cuda.amp.GradScaler(enabled=(cfg.mixed_precision == "fp16"))
+    scaler    = torch.cuda.amp.GradScaler(enabled=(cfg.mixed_precision == "fp16")) if device.type != "xla" else None
 
     if HAS_WANDB:
         wandb.init(project=cfg.wandb_project, name=f"{cfg.wandb_run_name}-rm",
