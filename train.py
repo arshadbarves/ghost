@@ -43,6 +43,7 @@ from model.gpt import LanguageModel
 from data.loader import make_pretrain_loaders
 from rich.console import Console
 from rich.table import Table
+from rich.progress import Progress, BarColumn, TextColumn, TimeRemainingColumn, TimeElapsedColumn
 
 console = Console()
 
@@ -133,7 +134,12 @@ def train(
         resume_path: Path to checkpoint to resume from (optional)
     """
     # ── Device setup ─────────────────────────────────────────────────────────
-    device     = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     dtype_map  = {"bf16": torch.bfloat16, "fp16": torch.float16, "no": torch.float32}
     autocast_t = dtype_map.get(train_cfg.mixed_precision, torch.bfloat16)
 
@@ -236,116 +242,133 @@ def train(
     best_val_loss = float("inf")
     t0            = time.time()
 
-    while step < train_cfg.total_steps:
+    # Create progress bar
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TextColumn("({task.completed}/{task.total})"),
+        TimeElapsedColumn(),
+        TextColumn("•"),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        train_task = progress.add_task(
+            "[cyan]Training", 
+            total=train_cfg.total_steps - start_step
+        )
 
-        # ── Learning rate update ──────────────────────────────────────────────
-        lr = get_lr(step, train_cfg)
-        set_lr(optimizer, lr)
+        while step < train_cfg.total_steps:
 
-        # ── Gradient accumulation loop ────────────────────────────────────────
-        optimizer.zero_grad(set_to_none=True)
-        step_loss = 0.0
+            # ── Learning rate update ──────────────────────────────────────────────
+            lr = get_lr(step, train_cfg)
+            set_lr(optimizer, lr)
 
-        for micro_step in range(train_cfg.grad_accumulation_steps):
-            try:
-                batch = next(train_iter)
-            except StopIteration:
-                train_iter = iter(train_loader)
-                batch = next(train_iter)
+            # ── Gradient accumulation loop ────────────────────────────────────────
+            optimizer.zero_grad(set_to_none=True)
+            step_loss = 0.0
 
-            input_ids = batch["input_ids"].to(device, non_blocking=True)
-            labels    = batch["labels"].to(device,    non_blocking=True)
+            for micro_step in range(train_cfg.grad_accumulation_steps):
+                try:
+                    batch = next(train_iter)
+                except StopIteration:
+                    train_iter = iter(train_loader)
+                    batch = next(train_iter)
 
-            with torch.autocast(device_type=device.type, dtype=autocast_t):
-                out  = model(input_ids, labels=labels)
-                # Scale loss by accumulation steps (to get mean, not sum)
-                loss = out["loss"] / train_cfg.grad_accumulation_steps
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                labels    = batch["labels"].to(device,    non_blocking=True)
+
+                with torch.autocast(device_type=device.type, dtype=autocast_t):
+                    out  = model(input_ids, labels=labels)
+                    # Scale loss by accumulation steps (to get mean, not sum)
+                    loss = out["loss"] / train_cfg.grad_accumulation_steps
+
+                if use_scaler:
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+
+                step_loss += loss.item()
+
+            # ── Gradient clipping & optimiser step ───────────────────────────────
+            if use_scaler:
+                scaler.unscale_(optimizer)
+
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), train_cfg.grad_clip
+            ).item()
 
             if use_scaler:
-                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                loss.backward()
+                optimizer.step()
 
-            step_loss += loss.item()
+            step += 1
+            accum_loss = 0.9 * accum_loss + 0.1 * step_loss  # exponential moving avg
+            progress.advance(train_task)
 
-        # ── Gradient clipping & optimiser step ───────────────────────────────
-        if use_scaler:
-            scaler.unscale_(optimizer)
+            # ── Logging ───────────────────────────────────────────────────────────
+            if step % train_cfg.log_every == 0:
+                elapsed = time.time() - t0
+                tokens_per_sec = (
+                    train_cfg.log_every
+                    * train_cfg.batch_size
+                    * train_cfg.seq_len
+                    * train_cfg.grad_accumulation_steps
+                    / elapsed
+                )
+                t0 = time.time()
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), train_cfg.grad_clip
-        ).item()
+                progress.console.print(
+                    f"  step {step:7,}  "
+                    f"loss {step_loss:.4f}  "
+                    f"ema {accum_loss:.4f}  "
+                    f"lr {lr:.2e}  "
+                    f"gnorm {grad_norm:.3f}  "
+                    f"tok/s {tokens_per_sec:,.0f}"
+                )
 
-        if use_scaler:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
+                if HAS_WANDB:
+                    wandb.log({
+                        "train/loss":         step_loss,
+                        "train/loss_ema":     accum_loss,
+                        "train/lr":           lr,
+                        "train/grad_norm":    grad_norm,
+                        "train/tokens_per_s": tokens_per_sec,
+                        "step":               step,
+                    })
 
-        step += 1
-        accum_loss = 0.9 * accum_loss + 0.1 * step_loss  # exponential moving avg
+            # ── Evaluation ────────────────────────────────────────────────────────
+            if step % train_cfg.eval_every == 0:
+                val_metrics = evaluate(model, val_loader, device, autocast_dtype=autocast_t)
+                vl = val_metrics["loss"]
+                vp = val_metrics["perplexity"]
 
-        # ── Logging ───────────────────────────────────────────────────────────
-        if step % train_cfg.log_every == 0:
-            elapsed = time.time() - t0
-            tokens_per_sec = (
-                train_cfg.log_every
-                * train_cfg.batch_size
-                * train_cfg.seq_len
-                * train_cfg.grad_accumulation_steps
-                / elapsed
-            )
-            t0 = time.time()
+                progress.console.print(
+                    f"  [cyan]EVAL[/cyan] step {step:7,}  "
+                    f"val_loss {vl:.4f}  "
+                    f"perplexity {vp:.2f}"
+                )
 
-            console.print(
-                f"  step {step:7,}  "
-                f"loss {step_loss:.4f}  "
-                f"ema {accum_loss:.4f}  "
-                f"lr {lr:.2e}  "
-                f"gnorm {grad_norm:.3f}  "
-                f"tok/s {tokens_per_sec:,.0f}"
-            )
+                is_best = vl < best_val_loss
+                if is_best:
+                    best_val_loss = vl
+                    progress.console.print(f"  [green]New best val loss: {vl:.4f}[/green]")
 
-            if HAS_WANDB:
-                wandb.log({
-                    "train/loss":         step_loss,
-                    "train/loss_ema":     accum_loss,
-                    "train/lr":           lr,
-                    "train/grad_norm":    grad_norm,
-                    "train/tokens_per_s": tokens_per_sec,
-                    "step":               step,
-                })
+                if HAS_WANDB:
+                    wandb.log({
+                        "val/loss":        vl,
+                        "val/perplexity":  vp,
+                        "step":            step,
+                    })
 
-        # ── Evaluation ────────────────────────────────────────────────────────
-        if step % train_cfg.eval_every == 0:
-            val_metrics = evaluate(model, val_loader, device, autocast_dtype=autocast_t)
-            vl = val_metrics["loss"]
-            vp = val_metrics["perplexity"]
+                if is_best:
+                    save_checkpoint(step, is_best=True)
 
-            console.print(
-                f"  [cyan]EVAL[/cyan] step {step:7,}  "
-                f"val_loss {vl:.4f}  "
-                f"perplexity {vp:.2f}"
-            )
-
-            is_best = vl < best_val_loss
-            if is_best:
-                best_val_loss = vl
-                console.print(f"  [green]New best val loss: {vl:.4f}[/green]")
-
-            if HAS_WANDB:
-                wandb.log({
-                    "val/loss":        vl,
-                    "val/perplexity":  vp,
-                    "step":            step,
-                })
-
-            if is_best:
-                save_checkpoint(step, is_best=True)
-
-        # ── Save checkpoint ───────────────────────────────────────────────────
-        if step % train_cfg.save_every == 0:
-            save_checkpoint(step)
+            # ── Save checkpoint ───────────────────────────────────────────────────
+            if step % train_cfg.save_every == 0:
+                save_checkpoint(step)
 
     # ── Final checkpoint ───────────────────────────────────────────────────────
     save_checkpoint(step)
